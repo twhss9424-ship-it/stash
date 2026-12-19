@@ -3,6 +3,7 @@ import io
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -762,7 +763,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/addadmin &lt;id&gt;: add admin\n"
             "/removeadmin &lt;id&gt;: remove admin\n"
             "/pardon &lt;id&gt;: clear anti-share strikes\n"
-            "/backup: send the database file to your private chat with the bot",
+            "/backup: send the database file to your private chat with the bot\n"
+            "/restore: reply to a backup file to restore the database",
             parse_mode=ParseMode.HTML,
         )
     elif chat.type == "private":
@@ -3253,6 +3255,68 @@ async def version_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(f"Running build {BUILD}")
 
 
+def restore_database(path):
+    """Replaces the live database with the file at `path`. Returns (user_count, error)."""
+    try:
+        src = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        check = src.execute("PRAGMA integrity_check").fetchone()[0]
+        if check != "ok":
+            src.close()
+            return None, f"That file is damaged ({check})."
+        tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "users" not in tables:
+            src.close()
+            return None, "That doesn't look like a backup of this bot (no users table)."
+        count = src.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    except sqlite3.DatabaseError as e:
+        return None, f"That isn't a valid database file: {e}"
+
+    if os.path.exists(DB_PATH):   # keep what is there now, just in case
+        shutil.copy2(DB_PATH, DB_PATH + ".before-restore")
+    dst = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    init_db()   # adds any tables/columns an older backup is missing
+    return count, ""
+
+
+async def restore_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Reply to a backup file (.sqlite3) with /restore. Owner only."""
+    if not await admin_guard(update, context, owner=True, group=False):
+        return
+    msg = update.effective_message
+    doc = msg.reply_to_message.document if msg.reply_to_message else None
+    if not doc:
+        await msg.reply_text("Reply to a backup file (.sqlite3) with /restore.")
+        return
+    if (doc.file_size or 0) > 19 * 1024 * 1024:
+        await msg.reply_text("That file is too big for me to download (limit 20 MB).")
+        return
+    tmp = tempfile.NamedTemporaryFile(suffix=".sqlite3", delete=False)
+    tmp.close()
+    try:
+        tg_file = await context.bot.get_file(doc.file_id)
+        await tg_file.download_to_drive(tmp.name)
+        count, err = await asyncio.to_thread(restore_database, tmp.name)
+    except Exception as e:
+        log.exception("Restore failed")
+        await msg.reply_text(f"Restore failed: {escape(str(e))}")
+        return
+    finally:
+        os.remove(tmp.name)
+    if err:
+        await msg.reply_text(f"❌ {escape(err)}\nNothing was changed.")
+        return
+    event(update.effective_user.id, "restore", f"{count} users")
+    await msg.reply_text(
+        f"✅ Database restored: {count} users.\n"
+        "The previous database was kept as a .before-restore file on the volume.\n"
+        "Send /stats to check, then /backup to save a fresh copy.")
+
+
 # Errors
 
 async def on_error(update, context):
@@ -3336,6 +3400,7 @@ def main():
     app.add_handler(CommandHandler("reminder",  reminder))
     app.add_handler(CallbackQueryHandler(send_confirm_callback, pattern=r"^send:\d+:(go|no)$"))
     app.add_handler(CommandHandler("backup",    backup_cmd))
+    app.add_handler(CommandHandler("restore",   restore_cmd))
     app.add_handler(CommandHandler("tickets",   tickets_cmd))
     app.add_handler(CallbackQueryHandler(tickets_page_callback, pattern=r"^tkpg:(\d+|cur)$"))
     app.add_handler(CommandHandler("say",       say_cmd))
