@@ -39,7 +39,7 @@ PUBLIC_CHANNEL_ID  = os.getenv("PUBLIC_CHANNEL_ID", "").strip()
 PRIVATE_CHANNEL_ID = os.getenv("PRIVATE_CHANNEL_ID", "").strip()
 REVIEW_CHANNEL_ID  = os.getenv("REVIEW_CHANNEL_ID", "").strip()   # optional
 DB_PATH            = os.getenv("DB_PATH", "drops.sqlite3")
-BUILD              = "2026-12-02-r17"   # shown by /version so you can tell which file is running
+BUILD              = "2026-12-19-r18"   # shown by /version so you can tell which file is running
 BACKUP_HOURS       = float(os.getenv("BACKUP_HOURS", "0") or 0)   # 0 = only on /backup
 
 INVITE_TTL_SECONDS    = 15 * 60
@@ -764,7 +764,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/removeadmin &lt;id&gt;: remove admin\n"
             "/pardon &lt;id&gt;: clear anti-share strikes\n"
             "/backup: send the database file to your private chat with the bot\n"
-            "/restore: reply to a backup file to restore the database",
+            "/restore: reply to a backup file to restore the database\n"
+            "/recheck: test every user, refresh names, show blocked/left/channel numbers",
             parse_mode=ParseMode.HTML,
         )
     elif chat.type == "private":
@@ -3317,6 +3318,181 @@ async def restore_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Send /stats to check, then /backup to save a fresh copy.")
 
 
+# /recheck: tests every known user against Telegram and reports the real numbers
+
+async def tg_call(fn, *args, **kw):
+    """Calls Telegram, waiting once if it asks us to slow down."""
+    try:
+        return await fn(*args, **kw)
+    except RetryAfter as e:
+        await asyncio.sleep(e.retry_after + 1)
+        return await fn(*args, **kw)
+
+
+async def probe_user(bot, uid):
+    """'ok', 'blocked', 'deactivated', 'never' (never started the bot) or 'error'."""
+    try:
+        await tg_call(bot.send_chat_action, uid, "typing")   # sends no message
+        return "ok"
+    except Forbidden as e:
+        s = str(e).lower()
+        if "deactivated" in s:
+            return "deactivated"
+        if "initiate" in s:
+            return "never"
+        return "blocked"
+    except BadRequest as e:
+        return "never" if "not found" in str(e).lower() else "error"
+    except TelegramError:
+        return "error"
+
+
+async def recheck_users(bot, progress=None):
+    with db() as c:
+        rows = c.execute("SELECT user_id, username, first_name, last_name FROM users "
+                         "ORDER BY user_id").fetchall()
+    now = int(time.time())
+    out = {"ok": [], "blocked": [], "deactivated": [], "never": [], "error": []}
+    chan = {"in": 0, "left": 0, "kicked": 0, "unknown": 0}
+    refreshed = 0
+    for n, r in enumerate(rows, 1):
+        uid = r["user_id"]
+        state = await probe_user(bot, uid)
+        out[state].append(uid)
+        with db() as c:
+            if state == "ok":
+                c.execute("UPDATE users SET blocked_at=NULL WHERE user_id=?", (uid,))
+            elif state in ("blocked", "deactivated"):
+                c.execute("UPDATE users SET blocked_at=COALESCE(blocked_at,?) WHERE user_id=?",
+                          (now, uid))
+            elif state == "never":   # they never opened a chat with the bot, so it can't message them
+                c.execute("UPDATE users SET started_at=NULL, blocked_at=NULL WHERE user_id=?",
+                          (uid,))
+        if state in ("ok", "blocked"):   # refresh their current name and @username
+            try:
+                ch = await tg_call(bot.get_chat, uid)
+                new = (ch.username or "", ch.first_name or "", ch.last_name or "")
+                if new != (r["username"] or "", r["first_name"] or "", r["last_name"] or ""):
+                    with db() as c:
+                        c.execute("UPDATE users SET username=?, first_name=?, last_name=? "
+                                  "WHERE user_id=?", (*new, uid))
+                    refreshed += 1
+            except TelegramError:
+                pass
+        try:   # are they in the private channel right now?
+            m = await tg_call(bot.get_chat_member, PRIVATE_CHAT, uid)
+            inside = is_in(m)
+            with db() as c:
+                c.execute("UPDATE users SET in_private=? WHERE user_id=?", (int(inside), uid))
+            if inside:
+                chan["in"] += 1
+            elif m.status == ChatMemberStatus.BANNED:
+                chan["kicked"] += 1
+            else:
+                chan["left"] += 1
+        except TelegramError:
+            chan["unknown"] += 1
+        if progress and n % 40 == 0:
+            await progress(n, len(rows))
+        await asyncio.sleep(0.05)
+    return rows, out, chan, refreshed
+
+
+async def run_recheck(bot, bot_data, status, by):
+    t0 = time.time()
+
+    async def progress(n, total):
+        try:
+            await status.edit_text(f"🔍 Rechecking users... {n}/{total}")
+        except TelegramError:
+            pass
+
+    try:
+        rows, out, chan, refreshed = await recheck_users(bot, progress)
+        try:
+            members = await bot.get_chat_member_count(PRIVATE_CHAT)
+        except TelegramError:
+            members = None
+        day_ago = int(time.time()) - 86400
+        with db() as c:
+            reach = c.execute("SELECT COUNT(*) FROM users WHERE started_at IS NOT NULL "
+                              "AND blocked_at IS NULL AND banned_at IS NULL").fetchone()[0]
+            banned = c.execute("SELECT COUNT(*) FROM users WHERE banned_at IS NOT NULL").fetchone()[0]
+            new24 = c.execute("SELECT COUNT(*) FROM users WHERE first_seen>=?", (day_ago,)).fetchone()[0]
+            rv = c.execute("SELECT COUNT(*), COALESCE(ROUND(AVG(rating),2),0) FROM reviews").fetchone()
+        lines = [
+            f"✅ Recheck done in {int(time.time() - t0)}s", "",
+            f"👥 Users known: {len(rows)}",
+            f"• Can be messaged: {len(out['ok'])}",
+            f"• Blocked the bot: {len(out['blocked'])}",
+            f"• Never started the bot: {len(out['never'])}",
+            f"• Deactivated accounts: {len(out['deactivated'])}",
+            f"• Couldn't check: {len(out['error'])}",
+            f"• /broadcast would reach: {reach}",
+            f"• Names refreshed: {refreshed}", "",
+            "📢 Private channel",
+            f"• Members according to Telegram: {members if members is not None else '?'} (includes admins)",
+            f"• Known users inside: {chan['in']}",
+        ]
+        if members is not None:
+            lines.append(f"• Members the bot has no record of: {max(0, members - chan['in'])}")
+        lines += [
+            f"• Known users who left: {chan['left']}",
+            f"• Known users removed/banned from it: {chan['kicked']}",
+            f"• Couldn't check: {chan['unknown']}", "",
+            f"⭐ Reviews: {rv[0]} (average {rv[1]})",
+            f"🚫 Banned: {banned}",
+            f"🆕 First seen in the last 24h: {new24}",
+        ]
+        await status.edit_text("\n".join(lines))
+        names = {"blocked": "Blocked the bot", "deactivated": "Deactivated accounts",
+                 "never": "Never started the bot", "error": "Couldn't check"}
+        txt = []
+        for k, title in names.items():
+            if out[k]:
+                txt.append(f"== {title} ({len(out[k])}) ==")
+                txt += [label(u) for u in out[k]]
+                txt.append("")
+        if txt:
+            await bot.send_document(status.chat_id, io.BytesIO("\n".join(txt).encode()),
+                                    filename="recheck-lists.txt",
+                                    caption="Who is in each group")
+        event(by, "recheck", f"users={len(rows)} blocked={len(out['blocked'])} "
+                             f"never={len(out['never'])}")
+    except Exception as e:
+        log.exception("Recheck failed")
+        try:
+            await status.edit_text(f"❌ Recheck failed: {e}")
+        except TelegramError:
+            pass
+    finally:
+        bot_data["recheck_running"] = False
+
+
+async def recheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Owner only. Checks everyone, refreshes names, and reports the real numbers."""
+    if not await admin_guard(update, context, owner=True):
+        return
+    msg = update.effective_message
+    if context.bot_data.get("recheck_running"):
+        await msg.reply_text("A recheck is already running.")
+        return
+    context.bot_data["recheck_running"] = True
+    status = await msg.reply_text("🔍 Rechecking all users, this takes a few minutes...")
+    context.application.create_task(
+        run_recheck(context.bot, context.bot_data, status, update.effective_user.id))
+
+
+async def post_stop(app):
+    """Runs when the bot is told to stop (redeploy/restart): one last backup to the owner."""
+    if not OWNER_ID:
+        return
+    try:
+        await asyncio.wait_for(send_backup(app.bot, OWNER_ID, "Backup on shutdown"), timeout=20)
+    except Exception as e:
+        log.warning("Shutdown backup failed: %s", e)
+
+
 # Errors
 
 async def on_error(update, context):
@@ -3367,7 +3543,7 @@ async def post_init(app):
 
 
 def main():
-    app = (Application.builder().token(TOKEN).post_init(post_init)
+    app = (Application.builder().token(TOKEN).post_init(post_init).post_stop(post_stop)
            .concurrent_updates(True).build())
 
     # Scans every update (runs before all other handlers)
@@ -3401,6 +3577,7 @@ def main():
     app.add_handler(CallbackQueryHandler(send_confirm_callback, pattern=r"^send:\d+:(go|no)$"))
     app.add_handler(CommandHandler("backup",    backup_cmd))
     app.add_handler(CommandHandler("restore",   restore_cmd))
+    app.add_handler(CommandHandler("recheck",   recheck_cmd))
     app.add_handler(CommandHandler("tickets",   tickets_cmd))
     app.add_handler(CallbackQueryHandler(tickets_page_callback, pattern=r"^tkpg:(\d+|cur)$"))
     app.add_handler(CommandHandler("say",       say_cmd))
